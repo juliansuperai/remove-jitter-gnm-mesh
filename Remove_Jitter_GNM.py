@@ -6,8 +6,10 @@ import re
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, maximum_filter1d
-from scipy.signal import savgol_filter
+from scipy.ndimage import distance_transform_edt, gaussian_filter1d, maximum_filter1d
+from scipy.signal import find_peaks, savgol_filter
+
+__version__ = "1.1.0"
 
 # Zero-based landmarks for the original 17,821-vertex Head order (v3, v4, OpenXR Head v4).
 N = 17821
@@ -135,13 +137,203 @@ def smooth_block(delta, rate, regions, cuts):
     return result
 
 
-def stabilize(vertices, fps=30, *, local=False, neutral_first=False, strength=1.0):
-    """Return a new array. Input: float (frames, 17821, 3), native GNM order."""
+def frame_rate(fps, tracking_fps=None):
+    """Use the track's rate if needed, but never silently resample a track."""
+    if tracking_fps is not None:
+        tracking_fps = float(np.asarray(tracking_fps).item())
+    if fps is None:
+        fps = tracking_fps if tracking_fps is not None else 30
+    fps = float(np.asarray(fps).item())
+    if not 1 <= fps <= 240:
+        raise ValueError("Expected 1–240 fps.")
+    if tracking_fps is not None and not np.isclose(fps, tracking_fps, rtol=1e-5):
+        raise ValueError(f"Tracking FPS ({tracking_fps:g}) does not match mesh FPS ({fps:g}).")
+    return fps
+
+
+def face_width(x):
+    """Ignore an isolated endpoint without trimming normal face contours."""
+    edges = np.partition(x.astype(np.result_type(x.dtype, np.float32)), (0, 1, -2, -1), axis=1)
+    left, lo, hi, right = edges[:, [0, 1, -2, -1]].T
+    span = hi - lo
+    limit = .10 * span
+    left = np.where((span > 0) & (lo - left > limit), lo, left)
+    right = np.where((span > 0) & (right - hi > limit), hi, right)
+    return right - left
+
+
+def tracking_data(tracking, count):
+    """Validate a single track. Coordinates and uncertainties are in pixels."""
+    key = "landmarks" if "landmarks" in tracking else "xy"
+    if not {key, "sigma", "landmark_indices"} <= set(tracking):
+        raise ValueError("Tracking needs landmarks (or xy), sigma and landmark_indices.")
+    xy, sigma, ids = (np.asarray(tracking[k]) for k in (key, "sigma", "landmark_indices"))
+    if sigma.shape == (count, 729, 1):
+        sigma = sigma[..., 0]
+    if xy.shape != (count, 729, 2) or sigma.shape != (count, 729):
+        raise ValueError("Expected 729 landmarks and sigmas per animated frame, excluding rest.")
+    if (ids.shape != (729,) or ids.dtype.kind not in "iu" or np.any(ids < 0)
+            or np.any(ids >= N) or len(np.unique(ids)) != 729):
+        raise ValueError("Expected 729 distinct, zero-based GNM vertex indices.")
+    lips = np.isin(ids, LIPS)
+    if lips.sum() != 72:
+        raise ValueError("Expected the GNM tracking layout with 72 lip landmarks.")
+    if any(a.dtype.kind not in "iuf" or not np.isfinite(a).all() for a in (xy, sigma)):
+        raise ValueError("Expected finite pixel coordinates and uncertainties.")
+    if np.any(sigma < 0):
+        raise ValueError("Negative landmark uncertainty.")
+    width = face_width(xy[..., 0])
+    if not np.isfinite(width).all() or np.any(width <= 0):
+        raise ValueError("Invalid face width.")
+    return ids, sigma, width
+
+
+def tracking_ratio(tracking, count):
+    """Lip ratio for diagnostics and comparison with earlier experiments."""
+    ids, sigma, width = tracking_data(tracking, count)
+    return np.median(sigma[:, np.isin(ids, LIPS)], axis=1) / width
+
+
+def face_regions(rest, mm):
+    """Soft partition of head-local space. Return (name, mask, onset, eye side)."""
+    center = rest[np.concatenate(EYES)].mean(0)
+    x, y, z = ((rest - center) * mm).T
+    # Skip the neck, ears and back of the head when estimating confidence.
+    face = (z > -24) & (abs(x) < 68) & (y < 75) & (y > -133)
+    top = ease((y - 15) / 20)
+    brow = ease((y - 5) / 9)
+    orbital = ease((y + 24) / 12) * ease((abs(x) - 5) / 12)
+    nose = ease((y + 57) / 16) * ease((30 - abs(x)) / 15)
+    chin = ease((-y - 79) / 22) * ease((52 - abs(x)) / 25)
+    mouth = ease((-y - 40) / 20) * ease((104 + y) / 17) * ease((46 - abs(x)) / 17)
+    right = ease((12 - x) / 24)
+    masks = []
+    remaining = np.ones(N, dtype=rest.dtype)
+
+    def add(name, area, onset, split=False):
+        weight = remaining * area
+        remaining[:] -= weight
+        if split:
+            masks.extend([(name, weight * right, onset, 0), (name, weight * (1 - right), onset, 1)])
+        else:
+            masks.append((name, weight, onset, None))
+
+    add("forehead", top, .011)
+    add("brow", brow, .011, True)
+    add("eye", orbital, .0085, True)
+    add("nose", nose, .009)
+    add("mouth", mouth, .010)
+    add("chin", chin, .014)
+    add("cheek", 1, .0125, True)
+    fade = ease((z + 60) / 36) * ease((y + 155) / 22) * ease((86 - abs(x)) / 18)
+    for name, mask, _, side in masks:
+        mask *= fade
+        mask[ORAL] = float(name == "mouth")
+        for k, (upper, lower) in enumerate(LIDS):
+            mask[EYES[k]] = mask[upper] = mask[lower] = float(name == "eye" and side == k)
+        mask[SKULL] = 0
+    return face, masks
+
+
+def eye_protection(frames, side, mm, rate):
+    """Protect coherent gaze changes, sudden jumps and rapid lid transitions."""
+    upper, lower = LIDS[side]
+    gap = frames[:, upper, 1].mean(1) - frames[:, lower, 1].mean(1)
+    gap = gap / max(np.percentile(gap, 75), 4 / mm)
+    gaze = frames[:, PUPILS[side]].mean(1) * mm
+
+    def speed(signal):
+        return np.linalg.norm(np.diff(signal, axis=0), axis=1) * rate
+
+    # Isolated tracking noise can trigger Classic's sensitive motion gate.
+    # Use short-term travel too, but never overlook an abrupt one-frame jump.
+    look = np.maximum((speed(smooth(gaze, .85, rate)) - .35) / .55,
+                      (speed(gaze) - 1.25) / .65)
+    blink = (np.abs(np.diff(gap)) * rate - .06) / .08
+    activity = ease(np.maximum(look, blink))
+    active = np.maximum(np.r_[activity, 0], np.r_[0, activity])
+    # A slow closure may not trip a speed threshold near its minimum.
+    minima, _ = find_peaks(-gap, prominence=.25)
+    active = maximum_filter1d(active, 2 * max(1, round(rate)) + 1)
+    return active, minima
+
+
+def auto_weights(tracking, frames, rest, mm, fps):
+    """Each region has its own blend and confidence-weighted time windows."""
+    count = len(frames)
+    ids, sigma, width = tracking_data(tracking, count)
+    face, masks = face_regions(rest, mm)
+    time = np.arange(count) / fps
+    radius = int(np.ceil(9 * .090 * fps))
+    for name, mask, onset, side in masks:
+        # Estimate from the core only, then feather the result at boundaries.
+        core = np.isin(ids, LIPS) if name == "mouth" else (mask[ids] > .5) & face[ids]
+        if core.sum() < 4:
+            continue
+        ratio = np.median(sigma[:, core], axis=1) / width
+        blend = gaussian_filter1d(ease((ratio - onset) / .007), .036 * fps)
+        if not blend.any():
+            continue
+        segments = None
+        if name == "eye":
+            activity, minima = eye_protection(frames, side, mm, fps / 30)
+            # Never average across a blink or saccade, or replace the baseline
+            # with an isolated raw sample between two protected movements.
+            segments = np.cumsum(activity >= 1)
+            lengths = np.bincount(segments, weights=(activity < 1))
+            blend *= (1 - activity) * (lengths[segments] >= 3)
+            # Ease back to Classic at the narrowest point without introducing
+            # a hard cut in the sampling window for a slow closure.
+            if len(minima):
+                distance = np.ones(count)
+                distance[minima] = 0
+                blend *= ease(distance_transform_edt(distance) / (3 * .090 * fps))
+        quality = np.minimum(1, ((onset + .002) / np.maximum(ratio, .0001)) ** 2)
+        windows = []
+        for start in range(0, count, 128):
+            rows = slice(start, min(count, start + 128))
+            if not blend[rows].any():
+                continue
+            cols = slice(max(0, start - radius), min(count, rows.stop + radius))
+            dt = time[rows, None] - time[None, cols]
+            kernel = np.exp(-.5 * (dt / .090) ** 2) * quality[None, cols]
+            if segments is not None:
+                kernel *= segments[rows, None] == segments[None, cols]
+                kernel[:, activity[cols] >= 1] = 0
+            total = kernel.sum(axis=1, keepdims=True)
+            kernel /= np.where(total > 0, total, 1)
+            windows.append((rows, cols, kernel.astype(rest.dtype)))
+        if windows:
+            yield mask, blend, windows
+
+
+def adapt_block(base, delta, rest, sl, extra):
+    """Blend independent candidates against the same baseline, never in series."""
+    result = base.copy()
+    for mask, blend, windows in extra:
+        idx = np.flatnonzero(mask[sl])
+        if not len(idx):
+            continue
+        weights = mask[sl][idx]
+        raw = np.ascontiguousarray(delta[:, idx]).reshape(len(delta), -1)
+        for rows, cols, kernel in windows:
+            strong = rest[idx] + (kernel @ raw[cols]).reshape(-1, len(idx), 3)
+            mix = (blend[rows, None] * weights).astype(base.dtype)[..., None]
+            result[rows, idx] += mix * (strong - base[rows, idx])
+    return result
+
+
+def stabilize(vertices, fps=None, *, local=False, neutral_first=False, strength=1.0,
+              tracking=None, mode="auto"):
+    """Filter raw (T, 17821, 3) vertices once. Optional tracking: see tracking_data."""
+    if mode not in ("auto", "classic"):
+        raise ValueError("Expected auto or classic mode.")
     v = np.asarray(vertices)
     if v.ndim != 3 or v.shape[1:] != (N, 3) or v.dtype.kind != 'f' or v.dtype.itemsize not in (4, 8):
         raise ValueError("Expected float32/64 GNM Head vertices (T, 17821, 3).")
-    if not 1 <= fps <= 240 or not 0 <= strength <= 1:
-        raise ValueError("Expected 1–240 fps and strength between 0 and 1.")
+    fps = frame_rate(fps, tracking.get("fps") if mode == "auto" and tracking is not None else None)
+    if not 0 <= strength <= 1:
+        raise ValueError("Expected strength between 0 and 1.")
     offset = int(neutral_first)
     frames = v[offset:]
     if len(frames) < 3 or not np.isfinite(v).all():
@@ -168,6 +360,9 @@ def stabilize(vertices, fps=30, *, local=False, neutral_first=False, strength=1.
     known = local and neutral_first
     rest = v[0] if known else aligned[0]
     controls, cuts = weights(aligned, rest, mm, rate, known)
+    extra = None
+    if mode == "auto" and tracking is not None:
+        extra = list(auto_weights(tracking, aligned, rest, mm, fps))
     out = v.copy()
     block = max(1, min(2048, 600000 // len(frames)))
     for i in range(0, N, block):
@@ -178,6 +373,8 @@ def stabilize(vertices, fps=30, *, local=False, neutral_first=False, strength=1.
         regions = [region[sl] for _, region in controls[1:]]
         filtered = smooth_block(delta, rate, regions, cuts)
         result = rest[sl] + filtered * (1 - b) + delta * b
+        if extra:
+            result = adapt_block(result, delta, rest[sl], sl, extra)
         if not local:
             result = result @ filtered_rot.transpose(0, 2, 1) + filtered_center
         if strength < 1:
@@ -278,14 +475,21 @@ def vertex_key(data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    parser.add_argument("--mode", choices=("auto", "classic"), default="auto",
+                        help="Auto uses tracking when available; classic forces the original filter")
+    parser.add_argument("--tracking", type=Path,
+                        help="Matching NPZ with landmarks, sigma and landmark_indices")
     parser.add_argument("input", type=Path, help="GNM .npy, .npz or a folder of OBJ frames")
     parser.add_argument("-o", "--output", type=Path, help="New file of the same type or new directory")
     parser.add_argument("--model", type=Path, help="Matching local GNM Head weights for parameters")
-    parser.add_argument("--fps", type=float, help="Override archive FPS (fallback: 30)")
+    parser.add_argument("--fps", type=float, help="Override mesh FPS (fallback: tracking FPS, then 30)")
     parser.add_argument("--strength", type=float, default=1, help="0 bypass, 1 full filter")
     parser.add_argument("--local", action="store_true", help="Head-local GNM axes; skip pose smoothing")
     parser.add_argument("--neutral-first", action="store_true", help="Skip a prepended rest mesh")
     args = parser.parse_args()
+    if args.tracking and args.mode == "classic":
+        parser.error("--tracking requires auto mode.")
     src = args.input
     if not src.exists():
         parser.error(f"Input not found: {src}")
@@ -309,7 +513,21 @@ def main():
         else:
             with np.load(src, allow_pickle=False) as archive:
                 data = dict(archive)
-        fps = args.fps if args.fps is not None else float(np.asarray(data.get("fps", 30)).item())
+        fps = args.fps if args.fps is not None else data.get("fps")
+        # Keep the tracking arrays even when decode() replaces the parameters.
+        tracking = None
+        tracking_fps = None
+        fields = ("landmarks", "xy", "sigma", "landmark_indices")
+        if args.tracking:
+            with np.load(args.tracking, allow_pickle=False) as archive:
+                tracking = {k: archive[k] for k in fields if k in archive.files}
+                tracking_fps = archive.get("fps")
+                if "pts" in data and "pts" in archive.files and not np.array_equal(data["pts"], archive["pts"]):
+                    raise ValueError("Tracking timestamps do not match this input.")
+        elif (args.mode == "auto" and {"sigma", "landmark_indices"} <= data.keys()
+              and ("landmarks" in data or "xy" in data)):
+            tracking = {k: data[k] for k in fields if k in data}
+        fps = frame_rate(fps, tracking_fps)
         key = vertex_key(data)
         if key is None:
             if not {"identity", "expression", "rotations"} <= data.keys():
@@ -320,7 +538,8 @@ def main():
             key = "vertices"
         shape = data[key].shape
         clean = stabilize(np.squeeze(data[key]), fps, local=args.local,
-                          neutral_first=args.neutral_first, strength=args.strength)
+                          neutral_first=args.neutral_first, strength=args.strength,
+                          tracking=tracking, mode=args.mode)
         data[key] = clean.reshape(shape)
         if "file" in data or "allow_pickle" in data:
             raise ValueError("Reserved NPZ key: file or allow_pickle.")
@@ -338,7 +557,12 @@ def main():
                     f.close()
                     dst.unlink(missing_ok=True)
                     raise
-        print(f"Saved {dst} | {len(clean) - int(args.neutral_first)} frames at {fps:g} fps")
+        mode = "auto (tracking)" if tracking is not None else "classic"
+        if args.mode == "auto" and tracking is None:
+            mode += " (no tracking)"
+        if args.strength == 0:
+            mode = "bypass"
+        print(f"Saved {dst} | {len(clean) - int(args.neutral_first)} frames at {fps:g} fps | {mode}")
     except (OSError, ValueError, ImportError, KeyError, TypeError) as exc:
         parser.error(str(exc))
 
