@@ -4,7 +4,7 @@
 
 ![Original demo at one-third speed: raw on the left, stabilized on the right](docs/original-demo.gif)
 
-*Raw on the left, stabilized on the right · ⅓ speed* · [HD video](./demo.mp4?raw=true)
+*Raw on the left, stabilized on the right · ⅓ speed* · [HD video](./docs/demo.mp4?raw=true)
 
 ## Jitter reduction
 
