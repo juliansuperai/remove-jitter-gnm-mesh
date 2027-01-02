@@ -38,3 +38,7 @@
 - **v1.0 — Initial release**: reduces jitter in GNM facial meshes.
 
 [Download the script](./Remove_Jitter_GNM.py) · [Installation, demos and measurements](docs/guide.md)
+
+## License
+
+The Python script is licensed under the [MIT License](LICENSE). Demo media and third-party assets are not covered by this license.
